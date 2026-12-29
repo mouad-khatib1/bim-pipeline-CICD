@@ -1,0 +1,27 @@
+# Composite action: the 3 steps every Python job repeats, written once.
+# Used by _python-ci.yml as:  - uses: ./.github/actions/setup-python-env
+name: Set up the Python environment
+description: Install Python (with a pip cache) and the app's dev dependencies
+
+inputs:
+  python-version:
+    description: Python version to install
+    default: "3.12"
+  working-directory:
+    description: Folder that holds requirements-dev.txt
+    default: app
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python ${{ inputs.python-version }}
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+        cache-dependency-path: ${{ inputs.working-directory }}/requirements*.txt
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: pip install -r requirements-dev.txt

@@ -1,0 +1,80 @@
+# PR checks: what must be green before a pull request can be merged into main.
+#
+#   changes ──┬── app    (lint → tests x3 Python → data quality on the real data)   only if app/ or .github/ changed
+#             └── image  (docker build + run the container once: the Dockerfile works)  same condition
+#   gate  ── the ONE required status check of the ruleset (green if nothing above failed)
+#
+# Why a gate job? A required check that is *skipped* (a PR that only edits the README skips app and image)
+# would block the merge forever. The gate always runs, so the ruleset only needs to know one name: "gate".
+name: PR checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read # the strict minimum: this workflow pushes nothing and writes nothing
+
+concurrency: # a new push on the PR cancels the previous, now useless, run
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      app: ${{ steps.diff.outputs.app }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        name: What changed in this PR?
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          echo "$changed"
+          app=false
+          if grep -qE '^(app/|\.github/)' <<< "$changed"; then app=true; fi
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "app changed: **$app**" >> "$GITHUB_STEP_SUMMARY"
+
+  app:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    uses: ./.github/workflows/_python-ci.yml
+
+  image:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image (never pushed from a PR)
+        run: docker build --build-arg GIT_SHA="${{ github.sha }}" -t bim-pipeline:pr app
+      - name: Run the container once, exactly as the deployment will
+        run: |
+          mkdir -p out && chmod 777 out # the container runs as a non-root user
+          docker run --rm -e BIM_ENV=pr \
+            -v "$PWD/app/data/landing:/app/data/landing:ro" -v "$PWD/out:/app/output" bim-pipeline:pr
+          test -s out/index.html && test -s out/run_metadata.json
+          echo "Container OK: \`$(docker image inspect bim-pipeline:pr --format '{{.Size}}' | numfmt --to=iec)\`" >> "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    if: always()
+    needs: [changes, app, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All required jobs passed (or were not needed)
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          if [[ " $RESULTS " == *" failure "* || " $RESULTS " == *" cancelled "* ]]; then
+            echo "::error::At least one check failed. Open it above to see why."
+            exit 1
+          fi

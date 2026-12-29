@@ -1,0 +1,44 @@
+# Composite action: run the pipeline IMAGE (never the source code) on the landing data, as every deployment does.
+# Used by _deploy.yml (dev, prod) and release.yml:   - uses: ./.github/actions/run-pipeline
+name: Run the BIM pipeline image
+description: Pull the image from ghcr.io, run it on the landing files, put its summary on the run page
+
+inputs:
+  image:
+    description: Image to run, ideally by digest (ghcr.io/<owner>/<repo>/bim-pipeline@sha256:...)
+    required: true
+  env:
+    description: Environment name written into the report (dev, prod, release)
+    required: true
+  landing:
+    description: Folder with the landing CSV files
+    default: app/data/landing
+  output:
+    description: Folder that receives the outputs (index.html, CSV, run_metadata.json, summary.md)
+    default: out
+
+runs:
+  using: composite
+  steps:
+    - name: Run ${{ inputs.image }}
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        BIM_ENV: ${{ inputs.env }}
+        LANDING: ${{ inputs.landing }}
+        OUTPUT: ${{ inputs.output }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        mkdir -p "$OUTPUT" && chmod 777 "$OUTPUT" # the container runs as a non-root user
+        docker run --rm -e BIM_ENV -e IMAGE \
+          -v "$PWD/$LANDING:/app/data/landing:ro" \
+          -v "$PWD/$OUTPUT:/app/output" \
+          "$IMAGE"
+
+    - name: Summary on the run page
+      if: always()
+      shell: bash
+      env:
+        OUTPUT: ${{ inputs.output }}
+      run: if [ -f "$OUTPUT/summary.md" ]; then cat "$OUTPUT/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi

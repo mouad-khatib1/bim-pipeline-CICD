@@ -1,0 +1,5 @@
+# Who must review what (enable "Require review from Code Owners" in the ruleset to enforce it).
+# Replace @your-github-user with your GitHub user or team.
+/.github/                  @your-github-user
+/app/data/reference/       @your-github-user
+/app/Dockerfile            @your-github-user

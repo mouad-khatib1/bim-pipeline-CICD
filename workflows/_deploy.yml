@@ -1,0 +1,83 @@
+# Reusable workflow: deploy ONE image to ONE environment.
+#   run the image on the landing data -> smoke test -> promote the image tag (:dev / :prod) -> keep the report
+# dev and prod call it with the same image digest: what was tested in dev is byte for byte what runs in prod.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      env:
+        type: string
+        required: true
+      image:
+        description: Image by digest (ghcr.io/<owner>/<repo>/bim-pipeline@sha256:...)
+        type: string
+        required: true
+      publish-pages:
+        description: Also package the report for GitHub Pages (production only)
+        type: boolean
+        default: false
+
+jobs:
+  deploy:
+    name: deploy (${{ inputs.env }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: ${{ inputs.env }} # prod: the job waits here until a required reviewer approves
+      url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    concurrency:
+      group: deploy-${{ inputs.env }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run the image
+        uses: ./.github/actions/run-pipeline
+        with:
+          image: ${{ inputs.image }}
+          env: ${{ inputs.env }}
+
+      - name: Smoke test (the numbers this deployment produced)
+        env:
+          EXPECTED_ENV: ${{ inputs.env }}
+          EXPECTED_IMAGE: ${{ inputs.image }}
+        shell: python
+        run: |
+          import json, os, sys
+          meta = json.load(open("out/run_metadata.json", encoding="utf-8"))
+          problems = []
+          if meta["failures"]:
+              problems.append(f"quality gate: {meta['failures']}")
+          if meta["daily_rows"] == 0:
+              problems.append("no row produced")
+          if meta["env"] != os.environ["EXPECTED_ENV"]:
+              problems.append(f"env is {meta['env']}")
+          if meta["image"] != os.environ["EXPECTED_IMAGE"]:
+              problems.append(f"ran {meta['image']} instead of the expected image")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"\n### Smoke test `{meta['env']}`: {'❌ ' + '; '.join(problems) if problems else '✅'}\n")
+              summary.write(f"commit `{meta['git_sha']}` · {meta['daily_rows']} rows · {meta['revenue_mad']:,.2f} MAD\n")
+          sys.exit(1 if problems else 0)
+
+      - name: Promote the image (tag :${{ inputs.env }} = what runs in this environment now)
+        env:
+          IMAGE: ${{ inputs.image }}
+          ENV_NAME: ${{ inputs.env }}
+        run: docker buildx imagetools create -t "${IMAGE%@*}:${ENV_NAME}" "$IMAGE"
+
+      - name: Keep the report (downloadable from the run page)
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-${{ inputs.env }}
+          path: out/
+          retention-days: 14
+
+      - name: Package the site for GitHub Pages
+        if: inputs.publish-pages
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: out/

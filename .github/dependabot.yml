@@ -1,0 +1,16 @@
+# Dependabot opens a PR when an action, a Python package or the Docker base image has a new version.
+# Those PRs go through the same PR checks as any other change: CI tells you if the upgrade is safe.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /app
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /app
+    schedule:
+      interval: weekly

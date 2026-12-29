@@ -1,0 +1,9 @@
+tests/
+tools/
+output/
+data/incoming/
+.venv/
+**/__pycache__/
+.pytest_cache/
+.ruff_cache/
+.coverage

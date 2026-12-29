@@ -1,0 +1,66 @@
+# Reusable workflow (called by pr.yml and deploy.yml): lint -> unit tests on 3 Python versions -> data quality gate.
+# A reusable workflow is a whole workflow you call like a function: `uses: ./.github/workflows/_python-ci.yml`.
+name: python-ci
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: app
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-python-env
+      - name: Lint (ruff check)
+        run: ruff check --output-format=github .
+      - name: Format (ruff format --check)
+        run: ruff format --check .
+
+  test:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false # see every red version, not just the first one
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-python-env
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Unit tests + coverage (fails under 85%)
+        run: pytest -v --cov --cov-report=term-missing --cov-fail-under=85
+
+  data-quality:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-python-env
+
+      - name: Run the pipeline on the real landing data (quality gate)
+        run: python -m bim_pipeline.pipeline
+        env:
+          GIT_SHA: ${{ github.sha }}
+
+      - name: Show the summary on the run page
+        if: always() && hashFiles('app/output/summary.md') != ''
+        run: cat output/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the outputs (downloadable from the run page)
+        if: always() && hashFiles('app/output/summary.md') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: pipeline-output
+          path: app/output/
+          retention-days: 7
