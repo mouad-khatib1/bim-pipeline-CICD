@@ -2,8 +2,12 @@ tests/
 tools/
 output/
 data/incoming/
-.venv/
+myvenv/
 **/__pycache__/
 .pytest_cache/
 .ruff_cache/
 .coverage
+.pytest_cache
+.ruff_cache
+*/__pycache__
+output/
