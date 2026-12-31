@@ -1,0 +1,141 @@
+# Deploy: every merge to main goes to dev automatically, then to production after a human approves.
+#
+#   ci ── build (image built ONCE, pushed to ghcr.io, signed provenance) ── deploy-dev ── deploy-prod (✋) ── publish
+#                                                                           automatic      approval         GitHub Pages
+#
+# Rollback = the same workflow with the "Run workflow" button and an existing image tag (sha-1a2b3c4, v1.0.0):
+# nothing is rebuilt, the old image goes through dev and the prod approval again.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Redeploy an existing image instead of building (e.g. v1.0.0 or sha-1a2b3c4). Empty = build main."
+        type: string
+        default: ""
+
+permissions:
+  contents: read # every job starts with read-only; the jobs that need more ask for it below
+
+concurrency: # deployments queue up: never two at the same time, never cancelled halfway
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    if: github.event_name == 'push' || inputs.image_tag == ''
+    uses: ./.github/workflows/_python-ci.yml
+
+  build:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # OIDC token to sign the provenance (Sigstore)
+      attestations: write # store the attestation
+      artifact-metadata: write # link the attestation to the image
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and push (tag = commit)
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}/bim-pipeline" # ghcr.io wants lowercase
+          tag="${repo}:sha-${GITHUB_SHA::7}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --build-arg GIT_SHA="$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$tag" app
+          docker push "$tag"
+          # From now on, refer to the image by DIGEST: a tag can move, a digest cannot.
+          image=$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")
+          {
+            echo "image=$image"
+            echo "name=$repo"
+            echo "digest=${image#*@}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Pushed \`$tag\` = \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Signed build provenance (who built this image, from which commit, with which workflow)
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  rollback:
+    if: github.event_name == 'workflow_dispatch' && inputs.image_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image: ${{ steps.find.outputs.image }}
+    steps:
+      - name: Find the existing image (nothing is rebuilt)
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          tag="ghcr.io/${GITHUB_REPOSITORY,,}/bim-pipeline:${IMAGE_TAG}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if ! docker pull "$tag"; then
+            echo "::error::Image $tag not found. Tags look like v1.0.0 or sha-1a2b3c4 (Packages page of the repo)."
+            exit 1
+          fi
+          image=$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Rolling back to \`$tag\` = \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-dev:
+    needs: [build, rollback]
+    # one of build / rollback ran, the other was skipped: continue unless something failed
+    if: ${{ !failure() && !cancelled() }}
+    permissions:
+      contents: read
+      packages: write # tag the image as :dev
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      env: dev
+      image: ${{ needs.build.outputs.image || needs.rollback.outputs.image }}
+
+  deploy-prod:
+    needs: [build, rollback, deploy-dev]
+    if: ${{ !failure() && !cancelled() }}
+    permissions:
+      contents: read
+      packages: write # tag the image as :prod
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      env: prod # environment with required reviewers: the job waits for an approval
+      image: ${{ needs.build.outputs.image || needs.rollback.outputs.image }}
+      publish-pages: true
+
+  publish:
+    needs: deploy-prod
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write # publish the site
+      id-token: write # deploy-pages proves where the deployment comes from
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - name: Publish the production report on GitHub Pages
+        id: pages
+        uses: actions/deploy-pages@v5
+      - run: echo "Production report -> ${{ steps.pages.outputs.page_url }}" >> "$GITHUB_STEP_SUMMARY"
