@@ -1,0 +1,56 @@
+# Release: pushing a version tag (git tag v1.0.0 && git push origin v1.0.0) turns an already deployed commit into
+# a named version. Nothing is rebuilt: the image of that commit gets the version tag, and a GitHub Release is
+# created with generated notes (the merged PRs) and the report files attached.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write # create the GitHub Release
+  packages: write # add the version tag to the image
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the whole history, to check the tag is on main
+
+      - name: The tag must point to a commit of main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::${GITHUB_REF_NAME} is not on main. Tag a commit that was merged (and deployed)."
+            exit 1
+          fi
+
+      - name: Tag the existing image with the version (no rebuild)
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}/bim-pipeline"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if ! docker buildx imagetools inspect "${repo}:sha-${GITHUB_SHA::7}" > /dev/null; then
+            echo "::error::No image for commit ${GITHUB_SHA::7}: wait for Deploy to build it, then re-run this job."
+            exit 1
+          fi
+          docker buildx imagetools create -t "${repo}:${GITHUB_REF_NAME}" "${repo}:sha-${GITHUB_SHA::7}"
+          echo "image=${repo}:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Run the released image (the report files attached to the release)
+        uses: ./.github/actions/run-pipeline
+        with:
+          image: ${{ steps.image.outputs.image }}
+          env: release
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "BIM pipeline $GITHUB_REF_NAME" \
+            out/daily_store_revenue.csv out/quarantine.csv out/run_metadata.json
+          echo "Released \`$GITHUB_REF_NAME\` (image \`${{ steps.image.outputs.image }}\`)" >> "$GITHUB_STEP_SUMMARY"
