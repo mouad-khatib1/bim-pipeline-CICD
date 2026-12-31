@@ -1,0 +1,69 @@
+# Monitor: every morning, check that the production report is online and green, like a user would.
+# Down or red -> an "incident" issue is opened (or updated). Healthy again -> the issue is closed automatically.
+name: Monitor production
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # 06:00 UTC every day
+  workflow_dispatch:
+    inputs:
+      file:
+        description: File to fetch on the site (type a wrong name to simulate an outage)
+        type: string
+        default: run_metadata.json
+
+permissions:
+  contents: read
+  pages: read # find the site URL
+  issues: write # open / close the incident issue
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }} # gh needs to know the repo: there is no checkout here
+      TITLE: "Incident: production report"
+    steps:
+      - name: Is the production report up and green?
+        id: probe
+        env:
+          FILE: ${{ inputs.file || 'run_metadata.json' }}
+        run: |
+          url="$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .html_url)${FILE}"
+          code=$(curl -s -o meta.json -w '%{http_code}' --max-time 30 "$url" || true)
+          problem=""
+          if [ "$code" != "200" ]; then
+            problem="HTTP ${code} on ${url}"
+          elif [ "$(jq -r '.failures | length' meta.json)" != "0" ]; then
+            problem="the report in production failed its quality gate: $(jq -c .failures meta.json)"
+          elif [ "$(jq -r .env meta.json)" != "prod" ]; then
+            problem="the site serves a $(jq -r .env meta.json) report, not prod"
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "problem=$problem" >> "$GITHUB_OUTPUT"
+          if [ -n "$problem" ]; then echo "::error::$problem"; exit 1; fi
+          echo "✅ ${url}: commit $(jq -r .git_sha meta.json), built $(jq -r .built_at meta.json)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update the incident issue
+        if: failure() && steps.probe.outputs.problem != ''
+        env:
+          PROBLEM: ${{ steps.probe.outputs.problem }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create incident --color B60205 --description "Production is broken" --force
+          body="**${PROBLEM}**"$'\n\n'"Detected by ${RUN_URL}. Fix it, or roll back: Actions → Deploy → Run workflow → image_tag."
+          existing=$(gh issue list --state open --label incident --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$TITLE" --label incident --body "$body"
+          fi
+
+      - name: Close the incident issue (production is healthy again)
+        if: success()
+        run: |
+          for n in $(gh issue list --state open --label incident --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Healthy again: ${{ steps.probe.outputs.url }}"
+          done
