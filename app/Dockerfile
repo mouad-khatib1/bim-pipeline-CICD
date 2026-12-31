@@ -1,6 +1,6 @@
 # The deployable artifact: code + Python + pandas + reference data, built ONCE per commit.
 # The landing data is NOT baked in: it is mounted at run time (docker run -v ...:/app/data/landing).
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 RUN useradd --create-home --uid 10001 pipeline
 WORKDIR /app
